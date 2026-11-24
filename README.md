@@ -46,7 +46,7 @@ synx  /Users/dk/proj  ◀─▶  dev@beefy:/srv/proj
 ## Install
 
 ```sh
-# one-liner (Linux & macOS, x86_64 + ARM64)
+# one-liner (Linux x86_64 + ARM64, macOS Apple Silicon)
 curl -fsSL https://raw.githubusercontent.com/Muvon/synx/master/install.sh | sh
 
 # from source

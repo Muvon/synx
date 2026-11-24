@@ -45,6 +45,14 @@ detect_target() {
         arm64|aarch64)  arch="aarch64" ;;
         *)              fail "Unsupported architecture: $(uname -m)" ;;
     esac
+    if [ "$os" = "apple-darwin" ] && [ "$arch" = "x86_64" ]; then
+        # A shell running under Rosetta on Apple Silicon reports x86_64.
+        if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
+            arch="aarch64"
+        else
+            fail "Macs with an Intel processor are not supported (supported: Apple Silicon)"
+        fi
+    fi
     printf "%s-%s\n" "$arch" "$os"
 }
 
@@ -148,7 +156,6 @@ ENVIRONMENT:
 SUPPORTED TARGETS:
     x86_64-unknown-linux-musl
     aarch64-unknown-linux-musl
-    x86_64-apple-darwin
     aarch64-apple-darwin
 
 EXAMPLES:
