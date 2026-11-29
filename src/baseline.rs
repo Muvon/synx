@@ -14,7 +14,8 @@
 //! init sync, then kept current as the live loop applies/forwards changes, so
 //! even a file created and deleted within one session is recorded correctly
 //! and never resurrects. Both share one on-disk file (a bare path → Entry
-//! map), keyed by root, living next to the hash cache in the user-cache dir.
+//! map behind a format header), keyed by root, living next to the hash cache
+//! in the user-cache dir.
 //!
 //! What reaches that file is confirmed state and nothing else. "We sent it"
 //! is not evidence the peer holds it — a link that drops mid-push, or an
@@ -58,7 +59,7 @@ impl Baseline {
 	fn load_from_path(path: &Path) -> Self {
 		match fs::read(path) {
 			Ok(bytes) => Self {
-				entries: postcard::from_bytes(&bytes).unwrap_or_default(),
+				entries: decode_entries(&bytes).unwrap_or_default(),
 			},
 			Err(_) => Self::default(),
 		}
@@ -276,7 +277,7 @@ impl LiveBaseline {
 		if !g.dirty || g.barrier_in_flight {
 			return false;
 		}
-		let Ok(bytes) = postcard::to_allocvec(&g.entries) else {
+		let Ok(bytes) = encode_entries(&g.entries) else {
 			return false;
 		};
 		g.snapshot = Some((g.generation, bytes));
@@ -320,7 +321,7 @@ impl LiveBaseline {
 			if !g.dirty {
 				return;
 			}
-			let Ok(bytes) = postcard::to_allocvec(&g.entries) else {
+			let Ok(bytes) = encode_entries(&g.entries) else {
 				return;
 			};
 			(bytes, g.generation)
@@ -345,6 +346,21 @@ impl LiveBaseline {
 			}
 		}
 	}
+}
+
+/// First bytes of every baseline file; the digit is the format number. A file
+/// without it was written by a build that could record paths the peer never
+/// held, so it is not evidence and loads as empty.
+const BASELINE_HEADER: &[u8] = b"synx-baseline-1\n";
+
+fn encode_entries(entries: &HashMap<PathBuf, Entry>) -> Result<Vec<u8>, postcard::Error> {
+	let mut bytes = BASELINE_HEADER.to_vec();
+	bytes.extend(postcard::to_allocvec(entries)?);
+	Ok(bytes)
+}
+
+fn decode_entries(bytes: &[u8]) -> Option<HashMap<PathBuf, Entry>> {
+	postcard::from_bytes(bytes.strip_prefix(BASELINE_HEADER)?).ok()
 }
 
 fn baseline_path_for(root: &Path) -> Option<PathBuf> {

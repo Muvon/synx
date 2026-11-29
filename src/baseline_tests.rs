@@ -1,4 +1,4 @@
-use super::{Baseline, LiveBaseline};
+use super::{Baseline, LiveBaseline, BASELINE_HEADER};
 use crate::protocol::{Entry, EntryKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -272,4 +272,39 @@ fn rename_rekeys_the_subtree_and_leaves_siblings() {
 	off.rename(Path::new("dir"), Path::new("moved"));
 	assert!(off.is_empty());
 	assert!(!live.is_empty());
+}
+
+#[test]
+fn a_file_in_the_unversioned_layout_loads_as_empty() {
+	// Builds up to 0.1.10 wrote the bare postcard map and could record paths
+	// the peer never held. Read back, those would delete the local copies.
+	let path = temp_path("old-layout");
+	let held = entry(1, [1; 32]);
+	let old_bytes = postcard::to_allocvec(&HashMap::from([(held.path.clone(), held)])).unwrap();
+	std::fs::write(&path, old_bytes).unwrap();
+	assert!(Baseline::load_from_path(&path).is_empty());
+	std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_saved_baseline_loads_back_with_the_same_entries() {
+	let path = temp_path("saved");
+	let held = entry(1, [1; 32]);
+	let entries = HashMap::from([(held.path.clone(), held)]);
+	let live = LiveBaseline::seed_to_path(Some(path.clone()), entries.clone(), &Baseline::default());
+	live.persist_now();
+	let loaded = Baseline::load_from_path(&path);
+	assert!(!loaded.is_empty());
+	assert!(loaded.matches(&entries));
+	std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_headed_file_with_a_corrupt_body_loads_as_empty() {
+	let path = temp_path("corrupt-body");
+	let mut bytes = BASELINE_HEADER.to_vec();
+	bytes.extend([0xff; 8]);
+	std::fs::write(&path, bytes).unwrap();
+	assert!(Baseline::load_from_path(&path).is_empty());
+	std::fs::remove_file(path).unwrap();
 }
