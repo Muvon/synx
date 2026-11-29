@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.11] - 2026-11-29
+
+Sync now preserves restored files after peer deletions and local changes during deletes and pulls; macOS support is limited to Apple Silicon.
+
+### 🔧 Improvements & Optimizations
+
+- **workflows**: pin workflow actions to commit SHAs `efdb769a`
+- **workflows**: upgrade Rust toolchain to 1.99.1 `9eecf846`
+
+### 🐛 Bug Fixes & Stability
+
+- **sync**: preserve restored files after peer deletions `d51d1295`
+- **macos**: restrict macOS support to Apple Silicon `ede761e2`
+- **sync**: preserve local changes during deletes and pulls `937494d6`
+
 ## [0.1.10] - 2026-10-24
 
 ### 📋 Release Summary
