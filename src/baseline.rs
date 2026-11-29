@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::protocol::Entry;
+use crate::protocol::{Entry, EntryKind};
 
 /// Read side: the baseline as it was at the last sync. Empty on first run.
 #[derive(Default)]
@@ -203,13 +203,25 @@ impl LiveBaseline {
 		}
 	}
 
-	/// Record that `path` is now gone on both sides.
+	/// Record that `path` is now gone on both sides, with everything beneath
+	/// it. A directory is deleted as one path, in the watcher's report and on
+	/// the wire. An entry left beneath it claims the peer still holds a file
+	/// it removed with the directory: the same content put back here is then
+	/// never sent, and the next session reads the claim as a deletion made on
+	/// the peer and removes the local copy.
 	pub fn remove(&self, path: &Path) {
 		if !self.enabled {
 			return;
 		}
 		if let Ok(mut g) = self.inner.lock() {
-			if g.entries.remove(path).is_some() {
+			let before = g.entries.len();
+			let known = g.entries.remove(path);
+			// A file or a symlink has nothing beneath it, which spares the
+			// search on the common delete.
+			if known.is_none_or(|entry| entry.kind == EntryKind::Dir) {
+				g.entries.retain(|held, _| !held.starts_with(path));
+			}
+			if g.entries.len() != before {
 				g.dirty = true;
 				g.generation = g.generation.wrapping_add(1);
 			}

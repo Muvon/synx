@@ -365,7 +365,7 @@ async fn a_stopped_rebase_mirrored_from_the_peer_does_not_pause_git_sync() {
 	fs::write(&head_name, b"refs/heads/feature\n").unwrap();
 	// The peer's git wrote it long ago; only the directory is fresh, from
 	// our own apply of it.
-	filetime::set_file_mtime(&head_name, filetime::FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+	crate::peer::set_mtime_ns(&head_name, 1_700_000_000_000_000_000).unwrap();
 	let input = encode([
 		Message::Hello {
 			version: PROTOCOL_VERSION,
@@ -397,4 +397,50 @@ async fn a_stopped_rebase_mirrored_from_the_peer_does_not_pause_git_sync() {
 		message,
 		Message::ManifestEntry(entry) if entry.path == Path::new(".git/rebase-merge/head-name")
 	)));
+}
+
+#[tokio::test]
+async fn a_delete_applied_during_initial_sync_never_blocks_the_clients_recreate() {
+	// The client's plan removes a path here, and a checkout on its side
+	// brings the path back once live sync runs. Both came from the client on
+	// one ordered stream, so the content is newer than the delete.
+	let root = TestDir::new("initial-delete-recreate");
+	fs::write(root.0.join("file"), b"v1").unwrap();
+	fs::write(root.0.join("old"), b"v1").unwrap();
+	let input = encode([
+		Message::Hello {
+			version: PROTOCOL_VERSION,
+			root: PathBuf::from("client"),
+			mode: SyncMode::Both,
+			compress: false,
+		},
+		Message::ManifestBegin,
+		Message::ManifestEnd,
+		Message::Delete {
+			path: PathBuf::from("file"),
+		},
+		Message::Rename {
+			from: PathBuf::from("old"),
+			to: PathBuf::from("new"),
+		},
+		Message::SyncDone,
+		Message::FileData {
+			entry: entry("file", EntryKind::File, b"v2"),
+			content: b"v2".to_vec(),
+		},
+		Message::FileData {
+			entry: entry("old", EntryKind::File, b"v2"),
+			content: b"v2".to_vec(),
+		},
+		Message::Bye,
+	])
+	.await;
+	let writer = Arc::new(Mutex::new(Vec::new()));
+	run_io(root.0.clone(), std::io::Cursor::new(input), writer)
+		.await
+		.unwrap();
+
+	assert_eq!(fs::read(root.0.join("file")).unwrap(), b"v2");
+	assert_eq!(fs::read(root.0.join("old")).unwrap(), b"v2");
+	assert_eq!(fs::read(root.0.join("new")).unwrap(), b"v1");
 }

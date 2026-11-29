@@ -227,9 +227,10 @@ fn applies_file_directory_symlink_rename_and_delete_safely() {
 		Path::new("moved/file.txt")
 	);
 
-	apply_delete(root.path(), Path::new("link")).unwrap();
-	apply_delete(root.path(), Path::new("moved")).unwrap();
-	apply_delete(root.path(), Path::new("missing")).unwrap();
+	let suppress = Suppression::default();
+	apply_delete(root.path(), Path::new("link"), &suppress).unwrap();
+	apply_delete(root.path(), Path::new("moved"), &suppress).unwrap();
+	apply_delete(root.path(), Path::new("missing"), &suppress).unwrap();
 	assert!(!root.path().join("link").exists());
 	assert!(!root.path().join("moved").exists());
 }
@@ -252,7 +253,7 @@ fn rejects_corrupt_wrong_kind_and_out_of_root_mutations() {
 
 	let escape = file_entry("../outside", b"evil");
 	assert!(apply_file_data(root.path(), &escape, b"evil").is_err());
-	assert!(apply_delete(root.path(), Path::new("../outside")).is_err());
+	assert!(apply_delete(root.path(), Path::new("../outside"), &Suppression::default()).is_err());
 
 	std::os::unix::fs::symlink(outside.path(), root.path().join("through-link")).unwrap();
 	let through_link = file_entry("through-link/sentinel", b"evil");
@@ -425,11 +426,7 @@ fn suppression_is_state_based_and_tracks_hashes_and_deletes() {
 	assert!(!suppression.is_echo(root.path(), &FsEvent::Modified(path.clone())));
 	fs::set_permissions(root.path().join(&path), fs::Permissions::from_mode(mode)).unwrap();
 
-	let changed_time = filetime::FileTime::from_unix_time(
-		mtime.div_euclid(1_000_000_000) + 1,
-		mtime.rem_euclid(1_000_000_000) as u32,
-	);
-	filetime::set_file_mtime(root.path().join(&path), changed_time).unwrap();
+	set_mtime_ns(&root.path().join(&path), mtime + 1_000_000_000).unwrap();
 	assert!(!suppression.is_echo(root.path(), &FsEvent::Modified(path.clone())));
 
 	fs::remove_file(root.path().join(&path)).unwrap();
@@ -577,9 +574,9 @@ fn git_gate_detects_live_stale_and_deferred_work() {
 	assert_eq!(closing.take_deferred().1.len(), 1);
 
 	fs::write(&marker, b"stale").unwrap();
-	filetime::set_file_mtime(
+	fs::set_times(
 		&marker,
-		filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(601)),
+		FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(601)),
 	)
 	.unwrap();
 	assert!(!git_busy(root.path()));
@@ -597,9 +594,9 @@ fn git_gate_covers_operations_in_linked_worktrees() {
 	fs::write(&lock, b"lock").unwrap();
 	assert!(git_busy(root.path()));
 
-	filetime::set_file_mtime(
+	fs::set_times(
 		&lock,
-		filetime::FileTime::from_system_time(SystemTime::now() - Duration::from_secs(601)),
+		FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(601)),
 	)
 	.unwrap();
 	assert!(!git_busy(root.path()));
@@ -619,7 +616,7 @@ async fn sequencer_state_applied_for_the_peer_never_arms_the_git_gate() {
 	for name in ["head-name", "message"] {
 		let child = rebase.join(name);
 		fs::write(&child, name).unwrap();
-		filetime::set_file_mtime(&child, filetime::FileTime::from_system_time(stopped)).unwrap();
+		fs::set_times(&child, FileTimes::new().set_modified(stopped)).unwrap();
 	}
 	assert!(!git_busy(root.path()));
 
@@ -2027,4 +2024,277 @@ async fn a_peers_delete_never_blocks_that_peers_recreate() {
 	.await
 	.unwrap();
 	assert!(!root.path().join("gone").exists());
+}
+
+/// The marks the watcher leaves when it sees `paths` vanish: its notify
+/// thread records every removal it observes, whoever caused it.
+fn observe_removals(suppress: &Suppression, paths: &[&str]) {
+	for path in paths {
+		suppress.mark_observed_deleted(PathBuf::from(path));
+	}
+}
+
+#[tokio::test]
+async fn a_peers_directory_delete_never_blocks_that_peers_recreate_of_its_children() {
+	// `git checkout master && git pull` removes a directory the old branch
+	// lacks and brings it back two seconds later: one `Delete` for the
+	// directory, then its content again, on one ordered stream. The delete
+	// took the children with it, the watcher saw them vanish, and their
+	// content was dropped as a stale create. The directory came back empty,
+	// the sender recorded the files converged, and the next session removed
+	// the sender's copies as deleted here.
+	let root = TestDir::new("recreate-dir");
+	let ctx = session_ctx(root.path());
+	let suppress = Suppression::default();
+	let pending = Pending::default();
+	let writer = Arc::new(Mutex::new(Vec::new()));
+
+	fs::create_dir_all(root.path().join("dir/sub")).unwrap();
+	fs::write(root.path().join("dir/file"), b"v1").unwrap();
+	fs::write(root.path().join("dir/sub/file"), b"v1").unwrap();
+	std::os::unix::fs::symlink("file", root.path().join("dir/link")).unwrap();
+
+	handle_incoming(
+		&ctx,
+		Message::Delete {
+			path: PathBuf::from("dir"),
+		},
+		&suppress,
+		&pending,
+		&writer,
+		true,
+	)
+	.await
+	.unwrap();
+	assert!(!root.path().join("dir").exists());
+	let removed = ["dir/file", "dir/sub/file", "dir/sub", "dir/link", "dir"];
+	observe_removals(&suppress, &removed);
+
+	// Our own apply removed them, so none of it goes back to the peer.
+	for path in removed {
+		assert!(
+			suppress.is_echo(root.path(), &FsEvent::Removed(PathBuf::from(path))),
+			"{path}"
+		);
+	}
+
+	let mut link = kind_entry("dir/link", EntryKind::Symlink);
+	link.link_target = Some(PathBuf::from("file"));
+	for message in [
+		Message::MkDir {
+			entry: kind_entry("dir", EntryKind::Dir),
+		},
+		Message::MkDir {
+			entry: kind_entry("dir/sub", EntryKind::Dir),
+		},
+		Message::FileData {
+			entry: file_entry("dir/file", b"v2"),
+			content: b"v2".to_vec(),
+		},
+		Message::FileData {
+			entry: file_entry("dir/sub/file", b"v2"),
+			content: b"v2".to_vec(),
+		},
+		Message::MkSymlink { entry: link },
+	] {
+		handle_incoming(&ctx, message, &suppress, &pending, &writer, true)
+			.await
+			.unwrap();
+	}
+	assert_eq!(fs::read(root.path().join("dir/file")).unwrap(), b"v2");
+	assert_eq!(fs::read(root.path().join("dir/sub/file")).unwrap(), b"v2");
+	assert_eq!(fs::read_link(root.path().join("dir/link")).unwrap(), Path::new("file"));
+}
+
+#[tokio::test]
+async fn a_refused_directory_delete_never_blocks_the_recreate_of_what_it_removed() {
+	// The delete is refused because one child carries an unsent change, yet
+	// the converged children are gone. The peer's later content for them is
+	// as new as after a delete that landed in full.
+	let root = TestDir::new("recreate-kept-dir");
+	fs::create_dir(root.path().join("pkg")).unwrap();
+	fs::write(root.path().join("pkg/same"), b"converged").unwrap();
+	fs::write(root.path().join("pkg/changed"), b"edited here").unwrap();
+	let mut ctx = session_ctx(root.path());
+	let converged = [
+		kind_entry("pkg", EntryKind::Dir),
+		file_entry("pkg/same", b"converged"),
+		file_entry("pkg/changed", b"as last synced"),
+	]
+	.map(|entry| (entry.path.clone(), entry));
+	ctx.baseline = LiveBaseline::seed(
+		root.path().to_path_buf(),
+		HashMap::from(converged),
+		&Baseline::default(),
+	);
+	let suppress = Suppression::default();
+	let pending = Pending::default();
+	let writer = Arc::new(Mutex::new(Vec::new()));
+
+	let refused = handle_incoming(
+		&ctx,
+		Message::Delete {
+			path: PathBuf::from("pkg"),
+		},
+		&suppress,
+		&pending,
+		&writer,
+		true,
+	)
+	.await
+	.unwrap_err();
+	assert!(refused.to_string().contains("keeping ours"), "{refused}");
+	assert!(!root.path().join("pkg/same").exists());
+	observe_removals(&suppress, &["pkg/same"]);
+
+	handle_incoming(
+		&ctx,
+		Message::FileData {
+			entry: file_entry("pkg/same", b"v2"),
+			content: b"v2".to_vec(),
+		},
+		&suppress,
+		&pending,
+		&writer,
+		true,
+	)
+	.await
+	.unwrap();
+	assert_eq!(fs::read(root.path().join("pkg/same")).unwrap(), b"v2");
+	assert_eq!(fs::read(root.path().join("pkg/changed")).unwrap(), b"edited here");
+}
+
+/// A tree with `deps/tool/run.sh`, converged with the peer: the baseline
+/// holds every path, and the suppression map still has the hash of the file
+/// from the sync that sent it.
+fn converged_tool_dir(root: &Path) -> (LiveBaseline, Suppression) {
+	fs::create_dir_all(root.join("deps/tool")).unwrap();
+	fs::write(root.join("deps/tool/run.sh"), b"body").unwrap();
+	let suppress = Suppression::default();
+	let mut converged = HashMap::new();
+	for path in ["deps", "deps/tool", "deps/tool/run.sh"] {
+		let entry = build_entry(root, Path::new(path)).unwrap().unwrap();
+		if entry.kind == EntryKind::File {
+			suppress.mark_set(entry.path.clone(), entry.mtime, entry.hash, entry.mode);
+		}
+		converged.insert(entry.path.clone(), entry);
+	}
+	let baseline = LiveBaseline::seed(root.to_path_buf(), converged, &Baseline::default());
+	(baseline, suppress)
+}
+
+async fn forward(root: &Path, events: Vec<FsEvent>, suppress: &Suppression, baseline: &LiveBaseline) -> Vec<Message> {
+	let writer = Arc::new(Mutex::new(Vec::new()));
+	forward_local_events(
+		root,
+		events,
+		&writer,
+		false,
+		suppress,
+		false,
+		&IgnoreStack::from_manifest(root, &[]),
+		&GitGate::default(),
+		baseline,
+	)
+	.await
+	.unwrap();
+	let wire = writer.lock().await.clone();
+	let mut reader = wire.as_slice();
+	let mut sent = Vec::new();
+	while !reader.is_empty() {
+		sent.push(read_message(&mut reader).await.unwrap());
+	}
+	sent
+}
+
+#[tokio::test]
+async fn a_restored_directory_sends_its_files_in_full_again() {
+	// `git checkout master && git pull` removes a directory the old branch
+	// lacks and restores it with the same content. The watcher reports the
+	// removal as one event for the directory, the peer deletes the whole
+	// tree, and the files beneath it were still on record as held by the
+	// peer: the restore went out as a `Touch`, which the peer drops for a
+	// file it does not have.
+	let root = TestDir::new("restore-dir-events");
+	let (baseline, suppress) = converged_tool_dir(root.path());
+
+	fs::remove_dir_all(root.path().join("deps/tool")).unwrap();
+	let sent = forward(
+		root.path(),
+		vec![FsEvent::Removed(PathBuf::from("deps/tool"))],
+		&suppress,
+		&baseline,
+	)
+	.await;
+	assert!(matches!(sent.as_slice(), [Message::Delete { path }] if path == Path::new("deps/tool")));
+
+	fs::create_dir(root.path().join("deps/tool")).unwrap();
+	fs::write(root.path().join("deps/tool/run.sh"), b"body").unwrap();
+	let sent = forward(
+		root.path(),
+		vec![
+			FsEvent::Created(PathBuf::from("deps/tool")),
+			FsEvent::Created(PathBuf::from("deps/tool/run.sh")),
+		],
+		&suppress,
+		&baseline,
+	)
+	.await;
+	assert!(
+		matches!(
+			sent.as_slice(),
+			[Message::MkDir { entry: dir }, Message::FileData { entry: file, content }]
+				if dir.path == Path::new("deps/tool")
+					&& file.path == Path::new("deps/tool/run.sh")
+					&& content == b"body"
+		),
+		"{sent:?}"
+	);
+}
+
+#[tokio::test]
+async fn the_sweep_finds_a_restored_directory_the_watcher_reported_as_one_event() {
+	// Same removal and restore, but the watcher reports the restore as one
+	// event for the directory too: its files appeared before the new
+	// directory was watched. The sweep is what sends them, and it compared
+	// them with baseline entries that outlived the directory's delete.
+	let root = TestDir::new("restore-dir-sweep");
+	let (baseline, suppress) = converged_tool_dir(root.path());
+
+	fs::remove_dir_all(root.path().join("deps/tool")).unwrap();
+	forward(
+		root.path(),
+		vec![FsEvent::Removed(PathBuf::from("deps/tool"))],
+		&suppress,
+		&baseline,
+	)
+	.await;
+	fs::create_dir(root.path().join("deps/tool")).unwrap();
+	fs::write(root.path().join("deps/tool/run.sh"), b"body").unwrap();
+	forward(
+		root.path(),
+		vec![FsEvent::Created(PathBuf::from("deps/tool"))],
+		&suppress,
+		&baseline,
+	)
+	.await;
+
+	let cache = Arc::new(StdMutex::new(HashCache::load(root.path())));
+	let events = reconcile_sweep(root.path(), &baseline, &cache, &GitGate::default())
+		.await
+		.unwrap()
+		.expect("swept");
+	assert!(
+		matches!(events.as_slice(), [FsEvent::Modified(path)] if path == Path::new("deps/tool/run.sh")),
+		"{events:?}"
+	);
+	let sent = forward(root.path(), events, &suppress, &baseline).await;
+	assert!(
+		matches!(
+			sent.as_slice(),
+			[Message::FileData { entry, content }]
+				if entry.path == Path::new("deps/tool/run.sh") && content == b"body"
+		),
+		"{sent:?}"
+	);
 }

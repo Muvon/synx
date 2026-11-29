@@ -189,6 +189,47 @@ fn disabled_unchanged_corrupt_and_failed_storage_are_safe() {
 }
 
 #[test]
+fn removing_a_directory_removes_what_was_beneath_it_and_leaves_siblings() {
+	let path = temp_path("remove-dir");
+	let mut entries = HashMap::new();
+	for (name, kind) in [
+		("dir", EntryKind::Dir),
+		("dir/sub", EntryKind::Dir),
+		("dir/sub/child", EntryKind::File),
+		("dir.txt", EntryKind::File),
+		("file", EntryKind::File),
+		("file/stale", EntryKind::File),
+		("orphan/child", EntryKind::File),
+	] {
+		let mut held = entry(1, [1; 32]);
+		held.path = PathBuf::from(name);
+		held.kind = kind;
+		entries.insert(held.path.clone(), held);
+	}
+	let live = LiveBaseline::seed_to_path(Some(path), entries, &Baseline::default());
+	let keys = |live: &LiveBaseline| {
+		live.with_entries(|e| {
+			let mut keys: Vec<PathBuf> = e.keys().cloned().collect();
+			keys.sort();
+			keys
+		})
+	};
+
+	// The peer deleted the directory as one path: it holds nothing beneath it.
+	live.remove(Path::new("dir"));
+	assert_eq!(
+		keys(&live),
+		["dir.txt", "file", "file/stale", "orphan/child"].map(PathBuf::from)
+	);
+	// A path with no entry of its own is searched too.
+	live.remove(Path::new("orphan"));
+	assert_eq!(keys(&live), ["dir.txt", "file", "file/stale"].map(PathBuf::from));
+	// A file has nothing beneath it, so only its own entry goes.
+	live.remove(Path::new("file"));
+	assert_eq!(keys(&live), ["dir.txt", "file/stale"].map(PathBuf::from));
+}
+
+#[test]
 fn rename_rekeys_the_subtree_and_leaves_siblings() {
 	let path = temp_path("rename");
 	let mut dir = entry(1, [0; 32]);

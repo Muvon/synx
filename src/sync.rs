@@ -19,7 +19,7 @@ use crate::paths::resolve_beneath;
 use crate::peer::{
 	apply_delete, apply_delta_to_file, apply_file_data, apply_mkdir, apply_rename, apply_symlink, compute_delta,
 	compute_signature, forward_local_events, git_busy, git_remotes, git_remotes_conflict, is_under_git, live_loop,
-	send_file, GitGate, Pending, Suppression,
+	send_file, set_mtime_ns, GitGate, Pending, Suppression,
 };
 use crate::protocol::{
 	read_message, write_frame, write_message, Entry, EntryKind, Message, SyncMode, IO_BUF_SIZE, PROTOCOL_VERSION,
@@ -369,11 +369,8 @@ where
 	// so it's a propagated deletion (not an unsynced local edit). Destructive,
 	// hence gated on the baseline match computed in build_plan.
 	for path in &del_local {
-		match apply_delete(&local_root, path) {
-			Ok(()) => {
-				suppress.mark_applied_delete(path.clone());
-				eprintln!("  {} × {}", "←".bright_cyan(), path.display());
-			}
+		match apply_delete(&local_root, path, &suppress) {
+			Ok(()) => eprintln!("  {} × {}", "←".bright_cyan(), path.display()),
 			Err(e) => tracing::warn!("local delete {}: {}", path.display(), e),
 		}
 	}
@@ -414,7 +411,7 @@ where
 			push.into_iter().partition(|e| !matches!(e.kind, EntryKind::File));
 
 		// Phase 0: propagate local deletions to the remote. The agent's
-		// init-sync loop applies these (apply_delete + mark_deleted).
+		// init-sync loop applies these (`apply_delete`).
 		for path in del_remote {
 			let mut w = writer_for_send.lock().await;
 			write_message(&mut *w, &Message::Delete { path }, compress).await?;
@@ -666,10 +663,8 @@ where
 				}
 			}
 			Message::Delete { path } => {
-				if let Err(e) = apply_delete(&local_root, &path) {
+				if let Err(e) = apply_delete(&local_root, &path, &suppress) {
 					warn_apply(&mut unconverged, &path, &e);
-				} else {
-					suppress.mark_applied_delete(path);
 				}
 			}
 			Message::Rename { from, to } => {
@@ -724,11 +719,7 @@ where
 				{
 					use std::os::unix::fs::PermissionsExt;
 					let _ = std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode));
-					let ft = filetime::FileTime::from_unix_time(
-						mtime.div_euclid(1_000_000_000),
-						mtime.rem_euclid(1_000_000_000) as u32,
-					);
-					let _ = filetime::set_file_mtime(&full, ft);
+					let _ = set_mtime_ns(&full, mtime);
 					suppress.mark_mtime(path, mtime);
 				}
 			}

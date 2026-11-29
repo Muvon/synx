@@ -23,7 +23,6 @@ postcard = { version = "1", features = ["alloc"] }
 clap = { version = "4.6", features = ["derive"] }
 dirs = "7"
 fast_rsync = "0.2"
-filetime = "0.2"
 humansize = "2.1"
 ignore = "0.4"
 notify = "8"

@@ -85,7 +85,7 @@ fn walk_removes_orphaned_temps_and_leaves_fresh_ones() {
 	fs::write(&orphan, b"left by a killed synx").unwrap();
 	fs::write(&in_flight, b"transfer still running").unwrap();
 	let long_ago = std::time::SystemTime::now() - ORPHAN_TMP_AGE - std::time::Duration::from_secs(60);
-	filetime::set_file_mtime(&orphan, filetime::FileTime::from_system_time(long_ago)).unwrap();
+	std::fs::set_times(&orphan, std::fs::FileTimes::new().set_modified(long_ago)).unwrap();
 
 	walk_manifest(&root.0, &mut HashCache::default(), None).unwrap();
 

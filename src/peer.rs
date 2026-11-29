@@ -6,13 +6,13 @@ use anyhow::{Context, Result};
 use humansize::{format_size, BINARY};
 use owo_colors::OwoColorize;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, FileTimes};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
@@ -44,6 +44,19 @@ fn lstat_mtime_ns(p: &Path) -> i64 {
 		Ok(m) => m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()),
 		Err(_) => 0,
 	}
+}
+
+/// Set the mtime of the file at `path` to `mtime_ns`, nanoseconds since the
+/// Unix epoch as entries carry it. Follows symlinks and leaves the access
+/// time alone.
+pub fn set_mtime_ns(path: &Path, mtime_ns: i64) -> std::io::Result<()> {
+	let from_epoch = Duration::from_nanos(mtime_ns.unsigned_abs());
+	let mtime = if mtime_ns < 0 {
+		UNIX_EPOCH - from_epoch
+	} else {
+		UNIX_EPOCH + from_epoch
+	};
+	fs::set_times(path, FileTimes::new().set_modified(mtime))
 }
 
 /// True if the local filesystem already has exactly what `entry` describes.
@@ -212,21 +225,42 @@ pub fn apply_symlink(root: &Path, entry: &Entry) -> Result<()> {
 	Ok(())
 }
 
-pub fn apply_delete(root: &Path, rel: &Path) -> Result<()> {
-	apply_delete_keeping(root, rel, &|_| false).map(|_| ())
+/// Delete `rel` and everything beneath it on the peer's instruction.
+pub fn apply_delete(root: &Path, rel: &Path, suppress: &Suppression) -> Result<()> {
+	apply_delete_keeping(root, rel, &|_| false, suppress).map(|_| ())
 }
 
-/// Delete `rel` and everything beneath it, except the files and symlinks
-/// `keep` claims (paths relative to the root). A directory holding a kept
-/// path stays. Returns the kept paths.
-pub fn apply_delete_keeping(root: &Path, rel: &Path, keep: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
+/// Delete `rel` and everything beneath it on the peer's instruction, except
+/// the files and symlinks `keep` claims (paths relative to the root). A
+/// directory holding a kept path stays. Returns the kept paths.
+///
+/// Every path removed is recorded in `suppress` as deleted for the peer, and
+/// so is `rel` once nothing beneath it was kept. The peer names only `rel`,
+/// but the watcher reports each child of a removed directory: a child left
+/// unrecorded reads as a delete made here, and the stale-create guard then
+/// drops the content the peer sends to bring it back.
+pub fn apply_delete_keeping(
+	root: &Path,
+	rel: &Path,
+	keep: &dyn Fn(&Path) -> bool,
+	suppress: &Suppression,
+) -> Result<Vec<PathBuf>> {
 	let full = resolve_beneath(root, rel)?;
 	let mut kept = Vec::new();
-	delete_keeping(&full, rel, keep, &mut kept)?;
+	delete_keeping(&full, rel, keep, suppress, &mut kept)?;
+	if kept.is_empty() {
+		suppress.mark_applied_delete(rel.to_path_buf());
+	}
 	Ok(kept)
 }
 
-fn delete_keeping(full: &Path, rel: &Path, keep: &dyn Fn(&Path) -> bool, kept: &mut Vec<PathBuf>) -> Result<()> {
+fn delete_keeping(
+	full: &Path,
+	rel: &Path,
+	keep: &dyn Fn(&Path) -> bool,
+	suppress: &Suppression,
+	kept: &mut Vec<PathBuf>,
+) -> Result<()> {
 	use std::io::ErrorKind::NotFound;
 	let meta = match fs::symlink_metadata(full) {
 		Ok(m) => m,
@@ -241,17 +275,24 @@ fn delete_keeping(full: &Path, rel: &Path, keep: &dyn Fn(&Path) -> bool, kept: &
 			return Ok(());
 		}
 		return match fs::remove_file(full) {
-			Err(e) if e.kind() != NotFound => Err(e.into()),
-			_ => Ok(()),
+			Ok(()) => {
+				// Every removed path gets its own mark here, so none of them
+				// needs the search beneath it that `mark_applied_delete` runs.
+				suppress.mark(rel.to_path_buf(), ApplyState::AppliedDelete);
+				Ok(())
+			}
+			Err(e) if e.kind() == NotFound => Ok(()),
+			Err(e) => Err(e.into()),
 		};
 	}
 	let kept_before = kept.len();
 	for child in fs::read_dir(full)? {
 		let name = child?.file_name();
-		delete_keeping(&full.join(&name), &rel.join(&name), keep, kept)?;
+		delete_keeping(&full.join(&name), &rel.join(&name), keep, suppress, kept)?;
 	}
 	if kept.len() == kept_before {
 		fs::remove_dir(full)?;
+		suppress.mark(rel.to_path_buf(), ApplyState::AppliedDelete);
 	}
 	Ok(())
 }
@@ -725,9 +766,7 @@ fn finalize_path(tmp: &Path, final_path: &Path, mode: u32, mtime: i64) -> Result
 			hint
 		);
 	}
-	let ft =
-		filetime::FileTime::from_unix_time(mtime.div_euclid(1_000_000_000), mtime.rem_euclid(1_000_000_000) as u32);
-	let _ = filetime::set_file_mtime(final_path, ft);
+	let _ = set_mtime_ns(final_path, mtime);
 	Ok(())
 }
 
@@ -1027,14 +1066,35 @@ impl Suppression {
 	/// Record a delete that originated here: the local user removed the
 	/// path and we sent the peer a `Delete`.
 	pub fn mark_deleted(&self, path: PathBuf) {
-		self.mark(path, ApplyState::Deleted);
+		self.mark_gone(path, ApplyState::Deleted);
 	}
 
 	/// Record a delete we performed on the peer's instruction. Suppresses
 	/// our watcher's echo without arming the stale-create guard against
 	/// that peer's later messages for the path.
 	pub fn mark_applied_delete(&self, path: PathBuf) {
-		self.mark(path, ApplyState::AppliedDelete);
+		self.mark_gone(path, ApplyState::AppliedDelete);
+	}
+
+	/// Record that `path` no longer exists, and drop what was recorded as
+	/// present beneath it. A directory goes as one path, in the watcher's
+	/// report and on the wire. A `Set` left for a file under it still vouches
+	/// that the peer holds that content (`prior_hash`), so the same content
+	/// put back is sent as a `Touch`, which the peer drops for a file it no
+	/// longer has.
+	fn mark_gone(&self, path: PathBuf, state: ApplyState) {
+		let Ok(mut g) = self.inner.lock() else {
+			return;
+		};
+		// A file is recorded with its content hash and has nothing beneath
+		// it, which spares the search on the common delete.
+		let was_file = matches!(g.map.get(&path), Some((ApplyState::Set { hash, .. }, _)) if *hash != NO_HASH);
+		if !was_file {
+			g.map.retain(|held, (held_state, _)| {
+				!(matches!(held_state, ApplyState::Set { .. }) && held.starts_with(&path))
+			});
+		}
+		g.map.insert(path, (state, Instant::now()));
 	}
 
 	fn mark(&self, path: PathBuf, state: ApplyState) {
@@ -1780,11 +1840,7 @@ where
 				anyhow::bail!("touch target is not a regular file: {}", path.display());
 			}
 			let _ = fs::set_permissions(&full, fs::Permissions::from_mode(mode));
-			let ft = filetime::FileTime::from_unix_time(
-				mtime.div_euclid(1_000_000_000),
-				mtime.rem_euclid(1_000_000_000) as u32,
-			);
-			let _ = filetime::set_file_mtime(&full, ft);
+			let _ = set_mtime_ns(&full, mtime);
 			// Mark using the actual on-disk mtime so our own watcher's echo
 			// of this metadata write matches exactly. Preserve any hash we
 			// had on record (content didn't change).
@@ -1861,20 +1917,28 @@ where
 			// sends it back, and `ApplyFailed` tells the peer the delete did
 			// not land in full. Ignored files go with their directory.
 			let guarded = ctx.baseline.with_entries(|converged| {
-				Some(apply_delete_keeping(root, &path, &|rel| {
-					!is_internal_temp(rel)
-						&& !ignores.is_ignored_rel(rel, false)
-						&& has_unsent_local_change(root, converged.get(rel), rel)
-				}))
+				Some(apply_delete_keeping(
+					root,
+					&path,
+					&|rel| {
+						!is_internal_temp(rel)
+							&& !ignores.is_ignored_rel(rel, false)
+							&& has_unsent_local_change(root, converged.get(rel), rel)
+					},
+					suppress,
+				))
 			});
 			let kept = match guarded {
 				Some(kept) => kept?,
 				// No baseline to compare against: the agent side.
 				None => {
-					apply_delete(root, &path)?;
+					apply_delete(root, &path, suppress)?;
 					Vec::new()
 				}
 			};
+			// The peer deleted the whole tree, so it holds nothing beneath
+			// the path any more, whatever stayed here.
+			ctx.baseline.remove(&path);
 			if !kept.is_empty() {
 				anyhow::bail!(
 					"delete of {}: {} changed here since the last sync, keeping ours",
@@ -1882,8 +1946,6 @@ where
 					kept.len()
 				);
 			}
-			ctx.baseline.remove(&path);
-			suppress.mark_applied_delete(path.clone());
 			if existed_before && log_event {
 				eprintln!("  {} × {}", "←".bright_cyan(), path.display());
 			}

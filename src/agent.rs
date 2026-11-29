@@ -223,12 +223,10 @@ where
 				}
 			}
 			Message::Delete { path } => {
-				if let Err(e) = apply_delete(&root, &path) {
+				if let Err(e) = apply_delete(&root, &path, &suppress) {
 					let failed = report_err(&path, &e);
 					let mut w = writer.lock().await;
 					let _ = write_message(&mut *w, &failed, compress).await;
-				} else {
-					suppress.mark_deleted(path);
 				}
 			}
 			Message::Rename { from, to } => {
@@ -237,7 +235,7 @@ where
 					let mut w = writer.lock().await;
 					let _ = write_message(&mut *w, &failed, compress).await;
 				} else {
-					suppress.mark_deleted(from);
+					suppress.mark_applied_delete(from);
 					let mt = resolve_beneath(&root, &to)
 						.ok()
 						.and_then(|full| std::fs::symlink_metadata(full).ok())
