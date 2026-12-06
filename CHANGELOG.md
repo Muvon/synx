@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0] - 2026-12-06
+
+Unversioned baseline files are rejected, and outgoing sync events wait until Git settles.
+
+### 🚨 Breaking Changes
+
+- **baseline**: reject unversioned baseline files `935da3d7`
+
+### 🔧 Improvements & Optimizations
+
+- **ci**: schedule CI and gate musl builds `3e70e822`
+
+### 🐛 Bug Fixes & Stability
+
+- **sync**: defer outgoing events until Git settles `7ed08826`
+
 ## [0.1.11] - 2026-11-29
 
 Sync now preserves restored files after peer deletions and local changes during deletes and pulls; macOS support is limited to Apple Silicon.
