@@ -179,7 +179,7 @@ pub fn walk_manifest(root: &Path, cache: &mut HashCache, ids: Option<&IdCache>) 
 	// exits. This avoids both a cache mutex and one channel synchronization
 	// per path in the hot parallel walk.
 	let (tx, rx) = mpsc::channel::<Vec<BuiltEntry>>();
-	let skip_git = crate::peer::git_busy(root);
+	let skip_git = crate::peer::git_busy(root, &std::collections::HashMap::new());
 	if skip_git {
 		tracing::info!("git operation in progress — excluding .git/ from this walk");
 	}

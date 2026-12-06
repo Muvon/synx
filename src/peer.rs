@@ -329,6 +329,16 @@ fn tmp_path(final_path: &Path) -> PathBuf {
 	dir.join(format!("{INTERNAL_TMP_PREFIX}{}-{nanos}", std::process::id()))
 }
 
+/// The directories an apply at `rel` creates on its way there: `rel`'s
+/// ancestors that do not exist yet.
+fn missing_parents(root: &Path, rel: &Path) -> Vec<PathBuf> {
+	rel.ancestors()
+		.skip(1)
+		.take_while(|dir| !dir.as_os_str().is_empty() && fs::symlink_metadata(root.join(dir)).is_err())
+		.map(Path::to_path_buf)
+		.collect()
+}
+
 /// True iff `path` (relative to sync root) is `.git` or lies under `.git/`.
 /// Cheap path-component check — no filesystem access.
 pub fn is_under_git(rel: &Path) -> bool {
@@ -355,7 +365,13 @@ pub fn is_under_git(rel: &Path) -> bool {
 /// `.git/` moves until they resume, and that on-disk state is what git
 /// itself resumes from, so it syncs like any other quiet state. Pausing on
 /// it forever would deadlock recovery from a crashed git.
-pub fn git_busy(root: &Path) -> bool {
+///
+/// A marker file still at the mtime synx left when it wrote it for the peer
+/// (`applied`, root-relative paths) is the peer's git state, not an operation
+/// here, and never counts. The sender's copy carries the sender's fresh
+/// mtime; counted, it shut this side's gate for `STALE_AFTER` and queued the
+/// peer's own removal of it behind that gate.
+pub fn git_busy(root: &Path, applied: &HashMap<PathBuf, i64>) -> bool {
 	use std::time::SystemTime;
 	/// Markers younger than this are treated as a live operation.
 	/// Older = stale, ignored. 10 min is well past any normal git step
@@ -370,16 +386,12 @@ pub fn git_busy(root: &Path) -> bool {
 	if !git_dir.is_dir() {
 		return false;
 	}
-	const MARKERS: &[&str] = &[
-		"rebase-merge",
-		"rebase-apply",
-		"MERGE_HEAD",
-		"CHERRY_PICK_HEAD",
-		"REVERT_HEAD",
-		"BISECT_LOG",
-		"index.lock",
-		"HEAD.lock",
-	];
+	let written_here = |p: &Path| {
+		p.strip_prefix(root)
+			.ok()
+			.and_then(|rel| applied.get(rel))
+			.is_none_or(|&mtime| mtime != lstat_mtime_ns(p))
+	};
 	// A linked worktree of this repo runs its git operations out of its own
 	// admin dir, `.git/worktrees/<name>/`. That dir sits inside the synced
 	// `.git/` and holds the same markers, so a commit there must pause the
@@ -391,12 +403,12 @@ pub fn git_busy(root: &Path) -> bool {
 		.map(|ent| ent.path());
 	let now = SystemTime::now();
 	for dir in std::iter::once(git_dir).chain(worktrees) {
-		for m in MARKERS {
+		for m in GIT_MARKERS {
 			let p = dir.join(m);
 			let Ok(meta) = fs::metadata(&p) else {
 				continue;
 			};
-			let Some(age) = newest_age(&p, &meta, now) else {
+			let Some(age) = newest_age(&p, &meta, now, &written_here) else {
 				continue;
 			};
 			if age <= STALE_AFTER {
@@ -414,17 +426,21 @@ pub fn git_busy(root: &Path) -> bool {
 
 /// How long ago git last wrote the marker at `p`: its own mtime for a file,
 /// the newest child's for a directory (`rebase-merge/`, `rebase-apply/`),
-/// which git rewrites on every step. `None` for an empty directory — nothing
-/// in it records a step. Cheap — bounded `readdir`, no recursion.
+/// which git rewrites on every step. Only files `written_here` count. `None`
+/// when nothing counts, e.g. an empty directory — nothing in it records a
+/// step. Cheap — bounded `readdir`, no recursion.
 ///
 /// A directory's own mtime is never read: it moves whenever any entry in it
 /// is created or removed, including by synx applying the peer's copy of this
 /// state (tmp + rename, unlink). Counted as git activity, every replayed op
 /// re-armed the gate for another `STALE_AFTER`, and a receiving repo froze
-/// mid-rebase with the finished state stuck in its defer queue. Applied
-/// children carry the sender's mtimes, and the sender only ships them once
-/// they are stale on its own side.
-fn newest_age(p: &Path, meta: &fs::Metadata, now: std::time::SystemTime) -> Option<Duration> {
+/// mid-rebase with the finished state stuck in its defer queue.
+fn newest_age(
+	p: &Path,
+	meta: &fs::Metadata,
+	now: std::time::SystemTime,
+	written_here: &dyn Fn(&Path) -> bool,
+) -> Option<Duration> {
 	let age_of = |m: &fs::Metadata| -> Duration {
 		m.modified()
 			.ok()
@@ -432,14 +448,40 @@ fn newest_age(p: &Path, meta: &fs::Metadata, now: std::time::SystemTime) -> Opti
 			.unwrap_or_default()
 	};
 	if !meta.is_dir() {
-		return Some(age_of(meta));
+		return written_here(p).then(|| age_of(meta));
 	}
 	fs::read_dir(p)
 		.ok()?
 		.flatten()
+		.filter(|ent| written_here(&ent.path()))
 		.filter_map(|ent| ent.metadata().ok())
 		.map(|m| age_of(&m))
 		.min()
+}
+
+/// What `git_busy` reads: names directly in `.git/` or in a linked
+/// worktree's admin dir `.git/worktrees/<name>/`, and files in the sequencer
+/// directories among them.
+const GIT_MARKERS: &[&str] = &[
+	"rebase-merge",
+	"rebase-apply",
+	"MERGE_HEAD",
+	"CHERRY_PICK_HEAD",
+	"REVERT_HEAD",
+	"BISECT_LOG",
+	"index.lock",
+	"HEAD.lock",
+];
+
+/// True for a root-relative path `git_busy` reads (see `GIT_MARKERS`).
+fn is_git_marker(rel: &Path) -> bool {
+	let names: Vec<&std::ffi::OsStr> = rel.iter().collect();
+	let in_admin_dir = match names.as_slice() {
+		[git, worktrees, _, rest @ ..] if *git == ".git" && *worktrees == "worktrees" => rest,
+		[git, rest @ ..] if *git == ".git" => rest,
+		_ => return false,
+	};
+	matches!(in_admin_dir, [marker] | [marker, _] if GIT_MARKERS.iter().any(|m| *marker == *m))
 }
 
 /// Keep `.git/` paused this long after git's markers disappear. `git_busy`
@@ -471,6 +513,9 @@ struct GitGateInner {
 	deferred_out: HashSet<PathBuf>,
 	/// Incoming `.git/` ops received while paused — replayed in order.
 	deferred_in: Vec<Message>,
+	/// Marker files synx wrote for the peer, with the mtime it left on each
+	/// (see `git_busy`). Bounded by the marker names.
+	applied_markers: HashMap<PathBuf, i64>,
 }
 
 impl GitGate {
@@ -478,18 +523,29 @@ impl GitGate {
 	/// after its markers clear. Refreshes the hysteresis timer when actually
 	/// busy.
 	pub fn busy(&self, root: &Path) -> bool {
-		if self.inner.lock().is_ok_and(|g| g.closing) {
+		let Ok(mut g) = self.inner.lock() else {
+			return git_busy(root, &HashMap::new());
+		};
+		if g.closing {
 			return false;
 		}
-		let raw = git_busy(root);
-		let Ok(mut g) = self.inner.lock() else {
-			return raw;
-		};
-		if raw {
+		if git_busy(root, &g.applied_markers) {
 			g.last_busy = Some(Instant::now());
 			return true;
 		}
 		matches!(g.last_busy, Some(t) if t.elapsed() < GIT_SETTLE)
+	}
+
+	/// Record that synx just wrote `rel` for the peer, if it is a git marker,
+	/// at the mtime it now has.
+	pub fn note_applied(&self, root: &Path, rel: &Path) {
+		if !is_git_marker(rel) {
+			return;
+		}
+		let mtime = lstat_mtime_ns(&root.join(rel));
+		if let Ok(mut g) = self.inner.lock() {
+			g.applied_markers.insert(rel.to_path_buf(), mtime);
+		}
 	}
 
 	/// Open the gate permanently for this session's teardown, so a final
@@ -1023,6 +1079,14 @@ enum ApplyState {
 	/// peer data can't resurrect the path, but is never an echo — the
 	/// delete still has to be forwarded to the peer.
 	ObservedDeleted,
+	/// We created this directory: for the peer's `MkDir`, or on the way to
+	/// a file or symlink the peer sent. Its mtime moves with every entry
+	/// added beneath it, our own applies included, so only its kind and
+	/// permission bits tell the echo of the creation from a local change.
+	/// Missed, the echo read as a local change: sent back, and while git was
+	/// busy here queued as our git operation's work, which refused the
+	/// peer's later delete of the directory as superseded.
+	Dir { mode: u32 },
 }
 
 const NO_HASH: [u8; 32] = [0u8; 32];
@@ -1063,6 +1127,16 @@ impl Suppression {
 		);
 	}
 
+	/// Record the directories at `paths` (root-relative) as created by us.
+	pub fn mark_dirs(&self, root: &Path, paths: Vec<PathBuf>) {
+		for path in paths {
+			if let Ok(meta) = fs::symlink_metadata(root.join(&path)) {
+				let mode = meta.permissions().mode() & PERM_BITS;
+				self.mark(path, ApplyState::Dir { mode });
+			}
+		}
+	}
+
 	/// Record a delete that originated here: the local user removed the
 	/// path and we sent the peer a `Delete`.
 	pub fn mark_deleted(&self, path: PathBuf) {
@@ -1081,7 +1155,8 @@ impl Suppression {
 	/// report and on the wire. A `Set` left for a file under it still vouches
 	/// that the peer holds that content (`prior_hash`), so the same content
 	/// put back is sent as a `Touch`, which the peer drops for a file it no
-	/// longer has.
+	/// longer has. A `Dir` left under it passes a directory recreated here
+	/// as our own echo, and the peer never gets it back.
 	fn mark_gone(&self, path: PathBuf, state: ApplyState) {
 		let Ok(mut g) = self.inner.lock() else {
 			return;
@@ -1091,7 +1166,7 @@ impl Suppression {
 		let was_file = matches!(g.map.get(&path), Some((ApplyState::Set { hash, .. }, _)) if *hash != NO_HASH);
 		if !was_file {
 			g.map.retain(|held, (held_state, _)| {
-				!(matches!(held_state, ApplyState::Set { .. }) && held.starts_with(&path))
+				!(matches!(held_state, ApplyState::Set { .. } | ApplyState::Dir { .. }) && held.starts_with(&path))
 			});
 		}
 		g.map.insert(path, (state, Instant::now()));
@@ -1196,6 +1271,10 @@ impl Suppression {
 					&& mode.is_none_or(|mode| {
 						fs::symlink_metadata(&full).is_ok_and(|meta| meta.permissions().mode() & PERM_BITS == mode)
 					})
+			}
+			(ApplyState::Dir { mode }, FsEvent::Created(_) | FsEvent::Modified(_)) => {
+				fs::symlink_metadata(root.join(key))
+					.is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & PERM_BITS == *mode)
 			}
 			(ApplyState::Deleted | ApplyState::AppliedDelete, FsEvent::Removed(_)) => !root.join(key).exists(),
 			_ => false,
@@ -1741,7 +1820,10 @@ where
 			}
 			let size = content.len();
 			let hash = entry.hash;
+			let parents = missing_parents(root, &entry.path);
 			apply_file_data(root, &entry, &content)?;
+			suppress.mark_dirs(root, parents);
+			ctx.gate.note_applied(root, &entry.path);
 			// Use the *actual* on-disk mtime so our own watcher's echo of
 			// this write matches exactly (set_file_mtime may be FS-rounded).
 			// Store hash too, so future sender checks can dedup via Touch.
@@ -1789,7 +1871,9 @@ where
 				tracing::debug!("dropping stale FileStart after delete: {}", entry.path.display());
 				return Ok(());
 			}
+			let parents = missing_parents(root, &entry.path);
 			pending.start(root, entry).await?;
+			suppress.mark_dirs(root, parents);
 		}
 		Message::FileChunk { path, data } => {
 			if !apply_remote {
@@ -1810,6 +1894,7 @@ where
 			if let Some(entry) = pending.end(root, &path).await? {
 				let mt = lstat_mtime_ns(&root.join(&entry.path));
 				suppress.mark_set(entry.path.clone(), mt, entry.hash, entry.mode);
+				ctx.gate.note_applied(root, &entry.path);
 				if log_event {
 					eprintln!(
 						"  {} {}  {}",
@@ -1847,6 +1932,7 @@ where
 			let prior = suppress.prior_hash(&path).unwrap_or(NO_HASH);
 			let new_mtime = lstat_mtime_ns(&full);
 			suppress.mark_set(path.clone(), new_mtime, prior, mode);
+			ctx.gate.note_applied(root, &path);
 			if log_event {
 				eprintln!("  {} {}  {}", "←".bright_cyan(), path.display(), "(touch)".dimmed());
 			}
@@ -1870,12 +1956,11 @@ where
 				tracing::debug!("dropping stale MkDir after delete: {}", entry.path.display());
 				return Ok(());
 			}
+			let mut created = missing_parents(root, &entry.path);
+			created.push(entry.path.clone());
 			apply_mkdir(root, &entry)?;
-			ctx.baseline.set(entry.clone());
-			// Use the actual on-disk mtime (dir mtime changes whenever
-			// children are added) so future echoes match precisely.
-			let mt = lstat_mtime_ns(&full);
-			suppress.mark_mtime(entry.path, mt);
+			ctx.baseline.set(entry);
+			suppress.mark_dirs(root, created);
 		}
 		Message::MkSymlink { entry } => {
 			if !apply_remote {
@@ -1895,7 +1980,9 @@ where
 				tracing::debug!("dropping stale MkSymlink after delete: {}", entry.path.display());
 				return Ok(());
 			}
+			let parents = missing_parents(root, &entry.path);
 			apply_symlink(root, &entry)?;
+			suppress.mark_dirs(root, parents);
 			ctx.baseline.set(entry.clone());
 			let mt = lstat_mtime_ns(&full);
 			suppress.mark_mtime(entry.path, mt);
@@ -1969,7 +2056,10 @@ where
 				);
 				return Ok(());
 			}
+			let parents = missing_parents(root, &to);
 			apply_rename(root, &from, &to)?;
+			suppress.mark_dirs(root, parents);
+			ctx.gate.note_applied(root, &to);
 			ctx.baseline.rename(&from, &to);
 			if let Some(e) = build_entry(root, &to)? {
 				ctx.baseline.set(e);
@@ -2140,11 +2230,6 @@ where
 	let events = coalesce(root, events)
 		.into_iter()
 		.filter_map(|event| filter_outgoing_event(root, ignores, event));
-	// Once per batch: if git is mid-operation, defer every event that touches
-	// .git/. Prevents partial rebase/merge state from leaking to the peer
-	// where it would race with the peer's own ref updates. Sticky (hysteresis)
-	// so the brief gaps between git's sub-steps don't open the gate.
-	let pause_git = gate.busy(root);
 	for ev in events {
 		// Watcher event kinds are hints, not truth. Measured on macOS
 		// FSEvents: a plain delete can arrive as `Modified`, a write as
@@ -2162,18 +2247,24 @@ where
 			tracing::trace!("echo suppressed: {:?}", ev);
 			continue;
 		}
-		if pause_git {
-			let key = match &ev {
-				FsEvent::Created(p) | FsEvent::Modified(p) | FsEvent::Removed(p) => p,
-				FsEvent::Renamed { to, .. } => to,
-			};
-			if is_under_git(key) {
-				// Defer, don't drop: replayed against current state once git
-				// settles (see live_loop's git_tick).
-				tracing::debug!("git busy: defer event {:?}", ev);
-				gate.defer_out(key.clone());
-				continue;
-			}
+		let key = match &ev {
+			FsEvent::Created(p) | FsEvent::Modified(p) | FsEvent::Removed(p) => p,
+			FsEvent::Renamed { to, .. } => to,
+		};
+		// If git is mid-operation, defer every event that touches `.git/`:
+		// partial rebase/merge state leaked to the peer races with its own ref
+		// updates, and a fresh sequencer file there shuts its gate for
+		// `STALE_AFTER`. Asked per event, right before this event's state is
+		// read: a batch that ships hundreds of objects (a replay after a
+		// rebase) outlasts the gap before the user's next git command, and a
+		// verdict taken at its start shipped that command's `rebase-merge/`.
+		// Sticky (hysteresis) so the gaps between git's sub-steps don't open it.
+		if is_under_git(key) && gate.busy(root) {
+			// Defer, don't drop: replayed against current state once git
+			// settles (see live_loop's git_tick).
+			tracing::debug!("git busy: defer event {:?}", ev);
+			gate.defer_out(key.clone());
+			continue;
 		}
 
 		match ev {

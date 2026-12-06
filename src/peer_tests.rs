@@ -537,10 +537,10 @@ fn coalesces_event_storms_and_maps_sync_directions() {
 fn git_gate_detects_live_stale_and_deferred_work() {
 	let root = TestDir::new("git-gate");
 	fs::create_dir(root.path().join(".git")).unwrap();
-	assert!(!git_busy(root.path()));
+	assert!(!git_busy(root.path(), &HashMap::new()));
 	let marker = root.path().join(".git/MERGE_HEAD");
 	fs::write(&marker, b"merge").unwrap();
-	assert!(git_busy(root.path()));
+	assert!(git_busy(root.path(), &HashMap::new()));
 
 	let gate = GitGate::default();
 	assert!(gate.busy(root.path()));
@@ -579,7 +579,7 @@ fn git_gate_detects_live_stale_and_deferred_work() {
 		FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(601)),
 	)
 	.unwrap();
-	assert!(!git_busy(root.path()));
+	assert!(!git_busy(root.path(), &HashMap::new()));
 }
 
 #[test]
@@ -589,17 +589,17 @@ fn git_gate_covers_operations_in_linked_worktrees() {
 	let root = TestDir::new("git-gate-worktree");
 	let admin = root.path().join(".git/worktrees/review");
 	fs::create_dir_all(&admin).unwrap();
-	assert!(!git_busy(root.path()));
+	assert!(!git_busy(root.path(), &HashMap::new()));
 	let lock = admin.join("index.lock");
 	fs::write(&lock, b"lock").unwrap();
-	assert!(git_busy(root.path()));
+	assert!(git_busy(root.path(), &HashMap::new()));
 
 	fs::set_times(
 		&lock,
 		FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(601)),
 	)
 	.unwrap();
-	assert!(!git_busy(root.path()));
+	assert!(!git_busy(root.path(), &HashMap::new()));
 }
 
 #[tokio::test]
@@ -608,7 +608,7 @@ async fn sequencer_state_applied_for_the_peer_never_arms_the_git_gate() {
 	let rebase = root.path().join(".git/rebase-merge");
 	fs::create_dir_all(&rebase).unwrap();
 	// An empty sequencer directory records no git step.
-	assert!(!git_busy(root.path()));
+	assert!(!git_busy(root.path(), &HashMap::new()));
 
 	// A rebase the peer stopped long ago, mirrored here: the children carry
 	// the sender's old mtimes, the directory a fresh one from our writes.
@@ -618,7 +618,7 @@ async fn sequencer_state_applied_for_the_peer_never_arms_the_git_gate() {
 		fs::write(&child, name).unwrap();
 		fs::set_times(&child, FileTimes::new().set_modified(stopped)).unwrap();
 	}
-	assert!(!git_busy(root.path()));
+	assert!(!git_busy(root.path(), &HashMap::new()));
 
 	// Replaying the peer's finish into it churns the directory. The gate
 	// must stay open so the rest of that finish lands now, not one
@@ -649,7 +649,7 @@ async fn sequencer_state_applied_for_the_peer_never_arms_the_git_gate() {
 
 	// A git step here writes a child with a current mtime: busy again.
 	fs::write(rebase.join("msgnum"), b"41").unwrap();
-	assert!(git_busy(root.path()));
+	assert!(git_busy(root.path(), &HashMap::new()));
 }
 
 #[tokio::test]
@@ -2297,4 +2297,267 @@ async fn the_sweep_finds_a_restored_directory_the_watcher_reported_as_one_event(
 		),
 		"{sent:?}"
 	);
+}
+
+/// The wire to the peer, and the git command the user starts once the first
+/// op of a batch is on it: a replay that ships hundreds of objects runs long
+/// enough for the next command to begin before it ends.
+struct GitStartsMidBatch {
+	wire: Vec<u8>,
+	git: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AsyncWrite for GitStartsMidBatch {
+	fn poll_write(
+		self: std::pin::Pin<&mut Self>,
+		_: &mut std::task::Context<'_>,
+		buf: &[u8],
+	) -> std::task::Poll<std::io::Result<usize>> {
+		let this = self.get_mut();
+		this.wire.extend_from_slice(buf);
+		if let Some(git) = this.git.take() {
+			git();
+		}
+		std::task::Poll::Ready(Ok(buf.len()))
+	}
+
+	fn poll_flush(
+		self: std::pin::Pin<&mut Self>,
+		_: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::task::Poll::Ready(Ok(()))
+	}
+
+	fn poll_shutdown(
+		self: std::pin::Pin<&mut Self>,
+		_: &mut std::task::Context<'_>,
+	) -> std::task::Poll<std::io::Result<()>> {
+		std::task::Poll::Ready(Ok(()))
+	}
+}
+
+async fn decode(wire: &[u8]) -> Vec<Message> {
+	let mut reader = wire;
+	let mut messages = Vec::new();
+	while !reader.is_empty() {
+		messages.push(read_message(&mut reader).await.unwrap());
+	}
+	messages
+}
+
+#[tokio::test]
+async fn a_rebase_started_during_a_replay_leaves_no_sequencer_dir_on_either_side() {
+	// Both mode with `.git/` synced. A rebase on the client just ended and the
+	// paths it touched replay to the agent in one batch; the user starts the
+	// next `git rebase -i` while that batch is still going out. Shipped, its
+	// fresh sequencer file kept the agent's gate shut for `STALE_AFTER`, the
+	// agent took its own echo of the directory it created for that file as
+	// local git work, and when the gate opened it sent the directory back and
+	// refused the client's delete of it: an empty `.git/rebase-merge` on both
+	// sides, and git saying "You are currently rebasing" after a checkout.
+	let mac = TestDir::new("rebase-mid-replay-client");
+	let dev = TestDir::new("rebase-mid-replay-agent");
+	for root in [&mac, &dev] {
+		fs::create_dir(root.path().join(".git")).unwrap();
+	}
+	let client = session_ctx(mac.path());
+	let agent = session_ctx(dev.path());
+	let (client_suppress, agent_suppress) = (Suppression::default(), Suppression::default());
+	let (client_pending, agent_pending) = (Pending::default(), Pending::default());
+	let sequencer = [".git/rebase-merge/head-name", ".git/rebase-merge/interactive"];
+
+	for path in sequencer {
+		client.gate.defer_out(PathBuf::from(path));
+	}
+	let client_rebase = mac.path().join(".git/rebase-merge");
+	let started = client_rebase.clone();
+	let replay = Arc::new(Mutex::new(GitStartsMidBatch {
+		wire: Vec::new(),
+		git: Some(Box::new(move || {
+			fs::create_dir(&started).unwrap();
+			for name in ["head-name", "interactive"] {
+				fs::write(started.join(name), b"").unwrap();
+			}
+		})),
+	}));
+	replay_deferred(&client, &client_suppress, &client_pending, &replay, true, true)
+		.await
+		.unwrap();
+
+	let to_client = Arc::new(Mutex::new(Vec::new()));
+	for msg in decode(&replay.lock().await.wire).await {
+		handle_incoming(&agent, msg, &agent_suppress, &agent_pending, &to_client, true)
+			.await
+			.unwrap();
+	}
+	// The agent's watcher reports the directory an apply created for a file.
+	let agent_rebase = dev.path().join(".git/rebase-merge");
+	if agent_rebase.exists() {
+		forward_local_events(
+			dev.path(),
+			vec![FsEvent::Created(PathBuf::from(".git/rebase-merge"))],
+			&to_client,
+			false,
+			&agent_suppress,
+			false,
+			&agent.ignores,
+			&agent.gate,
+			&agent.baseline,
+		)
+		.await
+		.unwrap();
+	}
+
+	// The rebase finishes, the user checks out another branch, and the client
+	// sends the removal of the sequencer state.
+	fs::remove_dir_all(&client_rebase).unwrap();
+	for path in sequencer.into_iter().chain([".git/rebase-merge"]) {
+		let msg = Message::Delete {
+			path: PathBuf::from(path),
+		};
+		handle_incoming(&agent, msg, &agent_suppress, &agent_pending, &to_client, true)
+			.await
+			.unwrap();
+	}
+
+	// `STALE_AFTER` later whatever the agent still holds is stale, its gate
+	// settles, and it replays what it queued.
+	if let Ok(children) = fs::read_dir(&agent_rebase) {
+		let stopped = SystemTime::now() - Duration::from_secs(601);
+		for child in children {
+			fs::set_times(child.unwrap().path(), FileTimes::new().set_modified(stopped)).unwrap();
+		}
+	}
+	agent.gate.inner.lock().unwrap().last_busy = Some(Instant::now() - GIT_SETTLE);
+	replay_deferred(&agent, &agent_suppress, &agent_pending, &to_client, true, true)
+		.await
+		.unwrap();
+	let to_agent = Arc::new(Mutex::new(Vec::new()));
+	for msg in decode(&to_client.lock().await).await {
+		handle_incoming(&client, msg, &client_suppress, &client_pending, &to_agent, true)
+			.await
+			.unwrap();
+	}
+
+	assert!(
+		!client_rebase.exists(),
+		"the client got a sequencer dir back after its rebase ended"
+	);
+	assert!(
+		!agent_rebase.exists(),
+		"the agent kept a sequencer dir the client removed"
+	);
+}
+
+#[tokio::test]
+async fn a_sequencer_file_applied_for_the_peer_is_not_a_git_operation_here() {
+	// The peer's rebase state arrives with the peer's fresh mtime. It is the
+	// peer's operation: queued here behind it, the peer's own removal of that
+	// state and every `.git/` write after it waited `STALE_AFTER`.
+	let root = TestDir::new("applied-marker");
+	fs::create_dir(root.path().join(".git")).unwrap();
+	let ctx = session_ctx(root.path());
+	let suppress = Suppression::default();
+	let pending = Pending::default();
+	let writer = Arc::new(Mutex::new(Vec::new()));
+	let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+	let interactive = Entry {
+		mtime: now_ns,
+		..file_entry(".git/rebase-merge/interactive", b"")
+	};
+	for msg in [
+		Message::FileData {
+			entry: interactive,
+			content: Vec::new(),
+		},
+		Message::FileData {
+			entry: file_entry(".git/index", b"checked out"),
+			content: b"checked out".to_vec(),
+		},
+	] {
+		handle_incoming(&ctx, msg, &suppress, &pending, &writer, true)
+			.await
+			.unwrap();
+	}
+	assert!(!ctx.gate.has_deferred());
+	assert_eq!(fs::read(root.path().join(".git/index")).unwrap(), b"checked out");
+
+	for path in [".git/rebase-merge/interactive", ".git/rebase-merge"] {
+		let msg = Message::Delete {
+			path: PathBuf::from(path),
+		};
+		handle_incoming(&ctx, msg, &suppress, &pending, &writer, true)
+			.await
+			.unwrap();
+	}
+	assert!(!root.path().join(".git/rebase-merge").exists());
+
+	// The same file written by a git command here is an operation here.
+	let rebase = root.path().join(".git/rebase-merge");
+	fs::create_dir(&rebase).unwrap();
+	fs::write(rebase.join("interactive"), b"").unwrap();
+	assert!(ctx.gate.busy(root.path()));
+}
+
+#[tokio::test]
+async fn a_directory_created_for_an_applied_file_is_an_echo() {
+	// Applying the peer's object creates its fan-out directory. The watcher
+	// reports that directory while a git command runs here; taken for local
+	// git work, it was queued as ours, sent back after the command, and the
+	// peer's delete of it (a `git gc` there) was refused as superseded.
+	let root = TestDir::new("applied-dir-echo");
+	fs::create_dir(root.path().join(".git")).unwrap();
+	let ctx = session_ctx(root.path());
+	let suppress = Suppression::default();
+	let pending = Pending::default();
+	let writer = Arc::new(Mutex::new(Vec::new()));
+	let object = ".git/objects/bc/0e047193";
+	handle_incoming(
+		&ctx,
+		Message::FileData {
+			entry: file_entry(object, b"blob"),
+			content: b"blob".to_vec(),
+		},
+		&suppress,
+		&pending,
+		&writer,
+		true,
+	)
+	.await
+	.unwrap();
+
+	let lock = root.path().join(".git/index.lock");
+	fs::write(&lock, b"lock").unwrap();
+	forward_local_events(
+		root.path(),
+		vec![
+			FsEvent::Created(PathBuf::from(".git/objects/bc")),
+			FsEvent::Created(PathBuf::from(object)),
+		],
+		&writer,
+		false,
+		&suppress,
+		false,
+		&ctx.ignores,
+		&ctx.gate,
+		&ctx.baseline,
+	)
+	.await
+	.unwrap();
+	let msg = Message::Delete {
+		path: PathBuf::from(".git/objects/bc"),
+	};
+	handle_incoming(&ctx, msg, &suppress, &pending, &writer, true)
+		.await
+		.unwrap();
+
+	fs::remove_file(&lock).unwrap();
+	ctx.gate.inner.lock().unwrap().last_busy = Some(Instant::now() - GIT_SETTLE);
+	replay_deferred(&ctx, &suppress, &pending, &writer, true, true)
+		.await
+		.unwrap();
+
+	assert!(!root.path().join(".git/objects/bc").exists());
+	let sent = decode(&writer.lock().await).await;
+	assert!(sent.is_empty(), "{sent:?}");
 }

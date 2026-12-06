@@ -303,7 +303,7 @@ where
 	// manifest, no exclusion, no .git/ entries — can trigger the clean-up.
 	let local_has_git = local_manifest.iter().any(|e| is_under_git(&e.path));
 	let remote_has_git = remote_manifest.iter().any(|e| is_under_git(&e.path));
-	if local_has_git && !remote_has_git && baseline.has_git() && !git_busy(&local_root) {
+	if local_has_git && !remote_has_git && baseline.has_git() && !git_busy(&local_root, &HashMap::new()) {
 		crate::ui::warn("local has leftover .git/ but remote has none — cleaning local .git/ to match");
 		let local_git_path = local_root.join(".git");
 		if let Err(e) = std::fs::remove_dir_all(&local_git_path) {
