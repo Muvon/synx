@@ -32,7 +32,7 @@ no daemons, no new auth.
    → `run_inner` (walk, manifest exchange, `build_plan`, initial sync)
    → `peer::live_loop`.
 5. `src/agent.rs` — `run_io`: the agent's mirror of steps 3–4.
-6. `src/peer.rs` — everything both sides share (~2200 lines; map below).
+6. `src/peer.rs` — everything both sides share (~2500 lines; map below).
 
 ## Module map
 
@@ -67,7 +67,7 @@ synx/
 - `git_busy` / `GitGate` — detects active git ops (rebase/merge/cherry-pick/revert/bisect markers, `index.lock`, `HEAD.lock`), queues `.git/` traffic until quiet.
 - `compute_signature` / `compute_delta` / `apply_delta_to_file` — fast_rsync deltas; result blake3-verified (fast_rsync uses MD4 internally, so blake3 is the only honest integrity check).
 - `Pending` — chunked transfer state machine (`start`/`chunk`/`end`).
-- `send_file` — push path: delta vs chunked vs whole-file; `is_precompressed` bypasses zstd for media/archives.
+- `send_file` — sends one file, whole or in chunks (`sync.rs` decides on deltas); `is_precompressed` skips zstd for media/archives.
 - `Suppression` — state-based echo suppression (`mark_set`/`mark_deleted`/`mark_applied_delete`/`mark_observed_deleted`/`is_echo`).
 - `SessionCtx` / `live_loop` / `handle_incoming` / `forward_local_events` / `coalesce` — the bidirectional live loop.
 - `git_remotes` / `normalize_git_url` / `git_remotes_conflict` — wrong-repo protection.
@@ -82,7 +82,7 @@ synx/
 | `IO_BUF_SIZE` | 64 KiB | protocol.rs | ssh stdio buffering |
 | `CHUNK_THRESHOLD` / `CHUNK_SIZE` | 4 MiB / 4 MiB | protocol.rs | whole-file below one chunk, streamed above |
 | `MAX_CONCURRENT_PUSHES` | 4 | sync.rs | semaphore-bounded pushes |
-| `DELTA_MIN_SIZE` / `DELTA_MAX_SIZE` | 256 KiB / 256 MiB | sync.rs | delta-sync band; outside → full transfer |
+| `DELTA_MIN_SIZE` / `DELTA_MAX_SIZE` | 256 KiB / 256 MiB | sync.rs | delta-sync band, initial sync only; outside it and in live mode → full transfer |
 | `RSYNC_BLOCK_SIZE` / `RSYNC_STRONG_LEN` | 4096 / 8 | peer.rs | fast_rsync signature params |
 | `SUPPRESS_TTL` / `SUPPRESS_SWEEP` | 60 s / 5 s | peer.rs | echo-suppression entry lifetime |
 | `RECONCILE_INTERVAL` | 30 s | peer.rs | missed-events sweep; skipped when the watcher was silent |
@@ -95,10 +95,13 @@ synx/
 
 ## CI (`.github/workflows/ci.yml`)
 
-Runs on push/PR to `main`/`master`/`develop`; newer pushes cancel in-progress
-runs for the same ref. Jobs: `rust` via reusable `muvon/ci-workflow` rust-ci
-(stable on ubuntu+macos, beta on ubuntu), `coverage` (badge JSON pushed to the
-`badges` branch), `musl-build` for x86_64 and aarch64, and `brief`.
+Runs on push/PR to `main`/`master`/`develop`, weekly (Mon 04:17 UTC) and by
+hand. A newer push cancels the run still in progress for the same branch or PR.
+Jobs: `rust` via reusable `muvon/ci-workflow` rust-ci (stable on ubuntu; pushes
+add macos; weekly and manual runs add beta on ubuntu), `coverage` (badge JSON
+pushed to the `badges` branch), `musl-build` for x86_64 and aarch64 (only when
+`Cargo.toml`, `Cargo.lock`, the build config or `ci.yml` changed, and on weekly
+and manual runs), and `brief`.
 
 `dependencies.yml` runs weekly (Mon 10:00 UTC): `cargo update` +
 `cargo upgrade --incompatible` + `cargo test` + `cargo audit`, then opens a
@@ -110,7 +113,7 @@ Verify CI then merge.
 1. Bump `version` in `Cargo.toml`.
 2. Don't touch `CHANGELOG.md` — it's auto-generated from the commit log.
 3. Tag **bare semver, no `v` prefix** (release.yml's tag filter is
-   `[0-9]+.[0-9]+.[0-9]+*`) and push it. `release.yml` then builds all four
-   targets (musl ×2, darwin ×2), publishes to crates.io, and creates the
+   `[0-9]+.[0-9]+.[0-9]+*`) and push it. `release.yml` then builds all three
+   targets (musl ×2, darwin aarch64), publishes to crates.io, and creates the
    GitHub release. `workflow_dispatch` can release a given tag manually.
    Installer: `install.sh` (pulls the GitHub-release tarballs).
