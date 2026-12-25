@@ -84,16 +84,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: muvon/ci-workflow/actions/rust-cache@master
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
-            ${{ runner.os }}-cargo-
+          key: musl-${{ matrix.target }}
 
       - name: cargo build (musl)
         run: cargo build --target ${{ matrix.target }}
