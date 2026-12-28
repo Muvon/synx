@@ -30,6 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::paths::state_file;
 use crate::protocol::{Entry, EntryKind};
 
 /// Read side: the baseline as it was at the last sync. Empty on first run.
@@ -50,7 +51,7 @@ impl Baseline {
 	/// which makes the three-way diff fall back to the conservative pull-back
 	/// behavior — never a mass delete.
 	pub fn load(root: &Path) -> Self {
-		let Some(path) = baseline_path_for(root) else {
+		let Some(path) = state_file(root, "baseline") else {
 			return Self::default();
 		};
 		Self::load_from_path(&path)
@@ -131,7 +132,7 @@ impl LiveBaseline {
 	/// Seed with the converged manifest and persist immediately, so even a
 	/// `--once` run or an instant disconnect leaves a correct baseline.
 	pub fn seed(root: PathBuf, entries: HashMap<PathBuf, Entry>, previous: &Baseline) -> Self {
-		Self::seed_to_path(baseline_path_for(&root), entries, previous)
+		Self::seed_to_path(state_file(&root, "baseline"), entries, previous)
 	}
 
 	fn seed_to_path(storage_path: Option<PathBuf>, entries: HashMap<PathBuf, Entry>, previous: &Baseline) -> Self {
@@ -361,14 +362,6 @@ fn encode_entries(entries: &HashMap<PathBuf, Entry>) -> Result<Vec<u8>, postcard
 
 fn decode_entries(bytes: &[u8]) -> Option<HashMap<PathBuf, Entry>> {
 	postcard::from_bytes(bytes.strip_prefix(BASELINE_HEADER)?).ok()
-}
-
-fn baseline_path_for(root: &Path) -> Option<PathBuf> {
-	let base = dirs::cache_dir()?.join("synx");
-	let mut h = blake3::Hasher::new();
-	h.update(root.as_os_str().as_encoded_bytes());
-	let id = h.finalize().to_hex();
-	Some(base.join(format!("{}.baseline", &id.as_str()[..16])))
 }
 
 #[cfg(test)]

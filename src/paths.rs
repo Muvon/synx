@@ -57,6 +57,17 @@ pub fn resolve_beneath(root: &Path, relative: &Path) -> io::Result<PathBuf> {
 	Ok(resolved)
 }
 
+/// Where synx keeps its own state for one sync root: a file in the user-cache
+/// dir, named after the root.
+pub fn state_file(root: &Path, extension: &str) -> Option<PathBuf> {
+	let id = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+	Some(
+		dirs::cache_dir()?
+			.join("synx")
+			.join(format!("{}.{extension}", &id.as_str()[..16])),
+	)
+}
+
 fn unsafe_path(path: &Path) -> io::Error {
 	io::Error::new(
 		io::ErrorKind::InvalidInput,

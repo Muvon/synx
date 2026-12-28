@@ -48,6 +48,7 @@ synx/
 │   ├── peer.rs             shared: apply_*, live_loop, Suppression, GitGate, delta, Pending
 │   ├── walker.rs           parallel manifest walk (blake3, all cores)
 │   ├── cache.rs            persistent (size,mtime)→hash cache
+│   ├── lock.rs             one client per local folder
 │   ├── baseline.rs         persisted converged manifest (three-way diff ancestor)
 │   ├── ignores.rs          per-directory .gitignore / .synxignore stack
 │   ├── watcher.rs          notify (FSEvents/inotify), debounce, tolerant subtree watch, IdCache rename pairing

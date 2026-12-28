@@ -15,7 +15,7 @@ use crate::baseline::{Baseline, LiveBaseline};
 use crate::cache::HashCache;
 use crate::cli::ClientArgs;
 use crate::ignores::IgnoreStack;
-use crate::paths::resolve_beneath;
+use crate::paths::{resolve_beneath, state_file};
 use crate::peer::{
 	apply_delete, apply_delta_to_file, apply_file_data, apply_mkdir, apply_rename, apply_symlink, compute_delta,
 	compute_signature, forward_local_events, git_busy, git_remotes, git_remotes_conflict, is_under_git, live_loop,
@@ -32,6 +32,12 @@ pub async fn run(args: ClientArgs) -> Result<()> {
 	let local_root = ensure_root(std::path::Path::new(&args.local))
 		.with_context(|| format!("invalid local path: {}", args.local))?;
 	let remote = parse_remote(&args.remote)?;
+	// Held until this function returns. A dry run changes nothing, so it may
+	// run beside a live client.
+	let _lock = match state_file(&local_root, "lock") {
+		Some(path) if !args.dry_run => Some(crate::lock::acquire(&local_root, &path)?),
+		_ => None,
+	};
 	crate::ui::banner(&local_root, &remote, args.mode);
 
 	// Wipe orphan tmps from any previous crashed run before we start.

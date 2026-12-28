@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::paths::state_file;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct HashCache {
 	entries: HashMap<PathBuf, CacheEntry>,
@@ -26,7 +28,7 @@ pub struct CacheEntry {
 
 impl HashCache {
 	pub fn load(root: &Path) -> Self {
-		let Some(path) = cache_path_for(root) else {
+		let Some(path) = state_file(root, "cache") else {
 			return Self::default();
 		};
 		Self::load_from_path(&path)
@@ -43,7 +45,7 @@ impl HashCache {
 		if !self.dirty {
 			return;
 		}
-		let Some(path) = cache_path_for(root) else {
+		let Some(path) = state_file(root, "cache") else {
 			return;
 		};
 		self.save_to_path(&path);
@@ -78,14 +80,6 @@ impl HashCache {
 		self.entries.insert(rel.to_path_buf(), next);
 		self.dirty = true;
 	}
-}
-
-fn cache_path_for(root: &Path) -> Option<PathBuf> {
-	let base = dirs::cache_dir()?.join("synx");
-	let mut h = blake3::Hasher::new();
-	h.update(root.as_os_str().as_encoded_bytes());
-	let id = h.finalize().to_hex();
-	Some(base.join(format!("{}.cache", &id.as_str()[..16])))
 }
 
 #[cfg(test)]

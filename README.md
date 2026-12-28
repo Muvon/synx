@@ -278,10 +278,11 @@ There's no config file. Everything is CLI flags. synx keeps this state on disk:
 ```
 ~/.cache/synx/<hash>.cache       # (size,mtime)→blake3 hash, per sync root
 ~/.cache/synx/<hash>.baseline    # what both sides last agreed on, per local folder
+~/.cache/synx/<hash>.lock        # held while synx runs; a second synx on that folder refuses to start
 ~/.ssh/synx-%C                   # SSH ControlMaster sockets
 ```
 
-On macOS the first two are in `~/Library/Caches/synx/`.
+On macOS the first three are in `~/Library/Caches/synx/`.
 
 ## Limits / future work
 
