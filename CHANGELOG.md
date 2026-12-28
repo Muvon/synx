@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0] - 2026-12-28
+
+Syncs now prevent concurrent runs for the same root.
+
+### ✨ New Features & Enhancements
+
+- **sync**: prevent concurrent syncs per root `a8080642`
+
+### 🔧 Improvements & Optimizations
+
+- **workflows**: adjust Rust dependency caching `eea12a19`
+- **workflows**: switch rust toolchain action to muvon/ci-workflow `3beee5dc`
+
+### 📚 Documentation & Examples
+
+- **docs**: clarify sync behavior and operating requirements `9264c4a3`
+
 ## [0.2.0] - 2026-12-06
 
 Unversioned baseline files are rejected, and outgoing sync events wait until Git settles.
