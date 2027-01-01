@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1] - 2027-01-01
+
+Existing files inside newly created directories are now reported by the watcher.
+
+### 🐛 Bug Fixes & Stability
+
+- **watcher**: report existing files inside new directories `98bb5721`
+
 ## [0.3.0] - 2026-12-28
 
 Syncs now prevent concurrent runs for the same root.
