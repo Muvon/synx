@@ -105,6 +105,35 @@ fn normalize_event(
 	}
 }
 
+/// Report what already sits inside a directory that just appeared.
+///
+/// inotify watches each directory separately, and `notify` adds the watch for
+/// a new one only after reading its create event. Files written before that
+/// never get an event of their own. Git does exactly this: it creates
+/// `.git/objects/xx/` and the object in it back to back, so the peer received
+/// an index and refs naming objects it did not have. A directory moved in from
+/// outside the tree loses its contents the same way.
+///
+/// By the time the debouncer delivers the directory its watch is in place, so
+/// this read plus the events after it cover everything in it.
+fn push_dir_contents(root: &Path, ignores: Option<&IgnoreStack>, dir: &Path, out: &mut Vec<FsEvent>) {
+	// A walker rooted below the sync root misses the ignore files above it,
+	// so every entry is also checked against the full stack.
+	for dent in build_walker(dir).build().flatten() {
+		let path = dent.path();
+		if dent.depth() == 0 || is_internal_temp(path) {
+			continue;
+		}
+		let is_dir = dent.file_type().is_some_and(|kind| kind.is_dir());
+		if ignores.is_some_and(|i| i.is_ignored_abs(path, is_dir)) {
+			continue;
+		}
+		if let Ok(rel) = path.strip_prefix(root) {
+			out.push(FsEvent::Created(rel.to_path_buf()));
+		}
+	}
+}
+
 /// Rename pairing for backends without rename cookies (macOS FSEvents): the
 /// two halves of a rename arrive as separate events and the old path is
 /// already gone, so they can only be matched by a (device, inode) remembered
@@ -460,7 +489,27 @@ pub fn spawn(root: PathBuf, suppress: Suppression, ignores: Arc<OnceLock<Arc<Ign
 							None => ev.event,
 						};
 						ids_cb.mark_reported(&raw);
-						normalize_event(&root_cb, &suppress, ignores.get().map(Arc::as_ref), &raw, &mut out);
+						let ignores = ignores.get().map(Arc::as_ref);
+						let reported = out.len();
+						normalize_event(&root_cb, &suppress, ignores, &raw, &mut out);
+						// FSEvents covers the whole tree with one stream, so only
+						// inotify misses files in a directory it is yet to watch.
+						if cfg!(target_os = "linux") {
+							let moved_in = matches!(raw.kind, EventKind::Modify(ModifyKind::Name(RenameMode::To)));
+							let appeared: Vec<PathBuf> = out[reported..]
+								.iter()
+								.filter_map(|event| match event {
+									FsEvent::Created(rel) => Some(rel),
+									FsEvent::Modified(rel) if moved_in => Some(rel),
+									_ => None,
+								})
+								.map(|rel| root_cb.join(rel))
+								.filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+								.collect();
+							for dir in appeared {
+								push_dir_contents(&root_cb, ignores, &dir, &mut out);
+							}
+						}
 					}
 					if !out.is_empty() {
 						let _ = tx.send(out);

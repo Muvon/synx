@@ -219,6 +219,65 @@ fn exploratory_git_style_churn() {
 }
 
 #[test]
+fn lists_a_new_directory_without_ignored_or_internal_files() {
+	let root = TestDir::new();
+	fs::write(root.0.join(".gitignore"), "*.log\n").unwrap();
+	fs::create_dir_all(root.0.join("new/nested")).unwrap();
+	for file in ["new/a", "new/skip.log", "new/.synx-tmp-123", "new/nested/b"] {
+		fs::write(root.0.join(file), b"x").unwrap();
+	}
+	let ignores = IgnoreStack::from_manifest(&root.0, &[]);
+
+	let mut out = Vec::new();
+	push_dir_contents(&root.0, Some(&ignores), &root.0.join("new"), &mut out);
+
+	out.sort_by_key(|event| format!("{event:?}"));
+	assert_eq!(
+		out,
+		["new/a", "new/nested", "new/nested/b"].map(|rel| FsEvent::Created(PathBuf::from(rel)))
+	);
+}
+
+// Linux only: inotify watches each directory separately, so files that land
+// before the watch on a new directory have no event. FSEvents has no such gap.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_watcher_reports_files_already_inside_a_new_directory() {
+	let dir = TestDir::new();
+	let outside = TestDir::new();
+	let root = dir.0.canonicalize().unwrap();
+	let ignores = Arc::new(OnceLock::new());
+	assert!(ignores.set(Arc::new(IgnoreStack::from_manifest(&root, &[]))).is_ok());
+	let mut handle = spawn(root.clone(), Suppression::default(), ignores).unwrap();
+
+	// Moved in whole: inotify names only the directory, every time.
+	fs::create_dir_all(outside.0.join("moved/nested")).unwrap();
+	fs::write(outside.0.join("moved/nested/file"), b"x").unwrap();
+	fs::rename(outside.0.join("moved"), root.join("moved")).unwrap();
+	let mut expected = vec![PathBuf::from("moved/nested/file")];
+
+	// Git's loose objects: the directory and its file back to back, a race
+	// against the watch that some of these lose.
+	for i in 0..100 {
+		let rel = PathBuf::from(format!("objects/{i:02}/object"));
+		fs::create_dir_all(root.join(rel.parent().unwrap())).unwrap();
+		fs::write(root.join(&rel), b"blob").unwrap();
+		expected.push(rel);
+	}
+
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while !expected.is_empty() && Instant::now() < deadline {
+		let got = recv_events(&mut handle.events, 0.2);
+		expected.retain(|path| {
+			!got.iter()
+				.any(|e| matches!(e, FsEvent::Created(p) | FsEvent::Modified(p) if p == path))
+		});
+	}
+	assert!(expected.is_empty(), "never reported: {expected:?}");
+	drop(handle);
+}
+
+#[test]
 fn starts_a_recursive_watcher() {
 	let root = TestDir::new();
 	let ignores = Arc::new(OnceLock::new());
